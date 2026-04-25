@@ -1,0 +1,368 @@
+--------------------------------------------------------------------------------
+-- SERVICES
+--------------------------------------------------------------------------------
+
+local DataStoreService = game:GetService("DataStoreService")
+local Players = game:GetService("Players")
+
+local _L = require(game.ReplicatedStorage:WaitForChild("Framework"):WaitForChild("Library"))
+while not _L.Loaded do task.wait() end
+
+--------------------------------------------------------------------------------
+-- DATASTORES
+--------------------------------------------------------------------------------
+
+local GUILD_DS = DataStoreService:GetDataStore("Guilds_v4")
+local LEADERBOARD_DS = DataStoreService:GetOrderedDataStore("Guilds_Donated_v4")
+local NameStore = DataStoreService:GetDataStore("GuildNames_v3")
+local PLAYER_GUILD_DS = DataStoreService:GetDataStore("PlayerGuild_v2")
+
+--------------------------------------------------------------------------------
+-- CACHE
+--------------------------------------------------------------------------------
+
+local Guilds = {}
+local PlayerGuild = {}
+local Invites = {}
+
+--------------------------------------------------------------------------------
+-- UTILS
+--------------------------------------------------------------------------------
+
+local function GenerateGUID()
+	return "G-" .. math.random(100000,999999) .. "-" .. os.time()
+end
+
+local function SafeSet(ds, key, value)
+	for i = 1, 3 do
+		local success = pcall(function()
+			ds:SetAsync(key, value)
+		end)
+		if success then return true end
+		task.wait(1)
+	end
+	return false
+end
+
+local function SaveGuild(guild)
+	pcall(function()
+		GUILD_DS:SetAsync(guild.GUID, guild)
+		LEADERBOARD_DS:SetAsync(guild.GUID, guild.TotalDonated or 0)
+	end)
+end
+
+local function StandardizeMembers(guild)
+	for uid, v in pairs(guild.Members) do
+		if type(v) == "string" then
+			guild.Members[uid] = {
+				Role = v,
+				Donated = 0,
+				Joined = os.time()
+			}
+		else
+			v.Role = v.Role or "Member"
+			v.Donated = v.Donated or 0
+			v.Joined = v.Joined or os.time()
+		end
+	end
+end
+
+local function LoadGuild(guid)
+	if Guilds[guid] then return Guilds[guid] end
+
+	local success, data = pcall(function()
+		return GUILD_DS:GetAsync(guid)
+	end)
+
+	if success and data then
+		StandardizeMembers(data)
+		Guilds[guid] = data
+		return data
+	end
+
+	return nil
+end
+
+local function GetPlayerGuild(player)
+	local guid = PlayerGuild[player.UserId]
+	if not guid then return nil end
+	return LoadGuild(guid)
+end
+
+local function GetPlayerRole(guild, userId)
+	if guild.Owner == userId then
+		return "Owner"
+	end
+	local m = guild.Members[userId]
+	return m and m.Role
+end
+
+--------------------------------------------------------------------------------
+-- UNIQUE NAME (SAFE)
+--------------------------------------------------------------------------------
+
+local function claimName(name)
+	local key = string.lower(name)
+
+	local success, result = pcall(function()
+		return NameStore:UpdateAsync(key, function(old)
+			if old then return old end
+			return true
+		end)
+	end)
+
+	if not success then
+		return false, "Datastore error"
+	end
+
+	if result then
+		return true
+	else
+		return false, "Name taken"
+	end
+end
+
+--------------------------------------------------------------------------------
+-- CREATE
+--------------------------------------------------------------------------------
+
+_L.Network.Invoked("Create Guild").OnInvoke = function(player, name, desc, icon)
+
+	-- validation
+	name = tostring(name or ""):gsub("%s+", "")
+	if name == "" then return false, "Empty name" end
+	if #name > 4 then return false, "Max 4 letters" end
+	if not string.match(name, "^[A-Za-z]+$") then return false, "Letters only" end
+
+	desc = desc or ""
+	if #desc > 200 then return false, "Max 200 chars" end
+
+	if typeof(icon) ~= "string" or not icon:find("rbxassetid://") then
+		return false, "Invalid icon"
+	end
+
+	-- already owns guild (FIXED)
+	if PlayerGuild[player.UserId] then
+		return false, "You already own a guild"
+	end
+
+	local ok, err = claimName(name)
+	if not ok then return false, err end
+
+	local guid = GenerateGUID()
+
+	local guild = {
+		GUID = guid,
+		Name = name,
+		Desc = desc,
+		Icon = icon,
+		Owner = player.UserId,
+		Members = {
+			[player.UserId] = {
+				Role = "Owner",
+				Donated = 0,
+				Joined = os.time()
+			}
+		},
+		TotalDonated = 0,
+		Created = os.time(),
+		Shout = "",
+		ShoutTime = 0
+	}
+
+	Guilds[guid] = guild
+	PlayerGuild[player.UserId] = guid
+
+	SaveGuild(guild)
+	SafeSet(PLAYER_GUILD_DS, player.UserId, guid)
+
+	return true
+end
+
+--------------------------------------------------------------------------------
+-- GET
+--------------------------------------------------------------------------------
+
+_L.Network.Invoked("Get My Guild").OnInvoke = function(player)
+	return GetPlayerGuild(player)
+end
+
+--------------------------------------------------------------------------------
+-- LEAVE
+--------------------------------------------------------------------------------
+
+_L.Network.Invoked("Leave Guild").OnInvoke = function(player)
+	local guild = GetPlayerGuild(player)
+	if not guild then return false end
+
+	if guild.Owner == player.UserId then
+		for uid,_ in pairs(guild.Members) do
+			PlayerGuild[uid] = nil
+			pcall(function()
+				PLAYER_GUILD_DS:RemoveAsync(uid)
+			end)
+		end
+
+		Guilds[guild.GUID] = nil
+
+		pcall(function()
+			GUILD_DS:RemoveAsync(guild.GUID)
+			NameStore:RemoveAsync(string.lower(guild.Name))
+		end)
+
+		return true
+	end
+
+	guild.Members[player.UserId] = nil
+	PlayerGuild[player.UserId] = nil
+
+	pcall(function()
+		PLAYER_GUILD_DS:RemoveAsync(player.UserId)
+	end)
+
+	SaveGuild(guild)
+	return true
+end
+
+--------------------------------------------------------------------------------
+-- INVITES
+--------------------------------------------------------------------------------
+
+_L.Network.Invoked("Accept Guild Invite").OnInvoke = function(player, guid)
+	if PlayerGuild[player.UserId] then
+		return false, "Already in guild"
+	end
+
+	local guild = LoadGuild(guid)
+	if not guild then return false end
+
+	guild.Members[player.UserId] = {
+		Role = "Member",
+		Donated = 0,
+		Joined = os.time()
+	}
+
+	PlayerGuild[player.UserId] = guid
+
+	SaveGuild(guild)
+	SafeSet(PLAYER_GUILD_DS, player.UserId, guid)
+
+	return true
+end
+
+--------------------------------------------------------------------------------
+-- DONATE
+--------------------------------------------------------------------------------
+
+_L.Network.Invoked("Guild Donate").OnInvoke = function(player, amount)
+	local guild = GetPlayerGuild(player)
+	if not guild then return false, "No guild" end
+
+	local save = _L.Saving.Get(player)
+	if not save then return false end
+
+	amount = tonumber(amount)
+	if not amount or amount <= 0 then return false, "Invalid" end
+
+	if save.Diamonds >= amount then
+		save.Diamonds -= amount
+		guild.TotalDonated += amount
+		guild.Members[player.UserId].Donated += amount
+
+		SaveGuild(guild)
+		return true
+	end
+
+	return false, "Not enough"
+end
+
+--------------------------------------------------------------------------------
+-- SHOUT
+--------------------------------------------------------------------------------
+
+_L.Network.Invoked("Shout Guild").OnInvoke = function(player, msg)
+	msg = tostring(msg or ""):sub(1,120)
+
+	local guild = GetPlayerGuild(player)
+	if not guild then return false end
+
+	local role = GetPlayerRole(guild, player.UserId)
+	if role ~= "Owner" and role ~= "Officer" then
+		return false, "No permission"
+	end
+
+	if tick() - (guild.ShoutTime or 0) < 30 then
+		return false, "Cooldown"
+	end
+
+	guild.Shout = msg
+	guild.ShoutTime = tick()
+
+	SaveGuild(guild)
+	return true
+end
+
+--------------------------------------------------------------------------------
+-- LEADERBOARD
+--------------------------------------------------------------------------------
+
+_L.Network.Invoked("Get Guild Leaderboard").OnInvoke = function()
+	local success, pages = pcall(function()
+		return LEADERBOARD_DS:GetSortedAsync(false, 50)
+	end)
+
+	if not success then return {} end
+
+	local data = pages:GetCurrentPage()
+	local result = {}
+
+	for rank, entry in ipairs(data) do
+		local guild = LoadGuild(entry.key)
+		if guild then
+			local count = 0
+			for _ in pairs(guild.Members) do count += 1 end
+
+			table.insert(result, {
+				Rank = rank,
+				Name = guild.Name,
+				Desc = guild.Desc,
+				Icon = guild.Icon,
+				Donated = guild.TotalDonated,
+				Members = count,
+				GUID = guild.GUID
+			})
+		end
+	end
+
+	return result
+end
+
+--------------------------------------------------------------------------------
+-- PLAYER LOAD
+--------------------------------------------------------------------------------
+
+Players.PlayerAdded:Connect(function(player)
+	local success, guid = pcall(function()
+		return PLAYER_GUILD_DS:GetAsync(player.UserId)
+	end)
+
+	if success and guid then
+		PlayerGuild[player.UserId] = guid
+		print("Loaded guild for", player.Name, guid)
+	else
+		print("No guild found for", player.Name)
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- AUTOSAVE
+--------------------------------------------------------------------------------
+
+task.spawn(function()
+	while true do
+		task.wait(60)
+		for _, guild in pairs(Guilds) do
+			SaveGuild(guild)
+		end
+	end
+end)
